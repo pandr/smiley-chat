@@ -12,6 +12,8 @@ from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 DEFAULT_MODEL = "gpt-4.1"
 DEEP_MODEL = "gpt-5-mini"
 
+HISTORY_FILE = os.path.expanduser("~/.chat_history")
+
 # Developer prompt template
 DEVELOPER_PROMPT = ("You are a concise, technical assistant. Answer tersely. "
                     "Do not use markdown or non ascii symbols (e.g. emojis) - user is on a terminal. "
@@ -19,12 +21,12 @@ DEVELOPER_PROMPT = ("You are a concise, technical assistant. Answer tersely. "
                     "Prefer OS-specific paths, commands, and behaviors as indicated by the System info below. "
                     "If unsure, state briefly what additional information would be needed. ")
 
-def build_developer_prompt():
+def build_developer_prompt(interactive=False):
     """Constructs the full developer prompt with system information."""
     import platform
 
     # Get basic system info using platform module (cross-platform)
-    system = platform.system()  # Linux, Darwin, Windows, etc.
+    system = platform.system()
 
     try:
         uname_output = subprocess.check_output(['uname', '-a'], text=True).strip()
@@ -32,7 +34,7 @@ def build_developer_prompt():
         uname_output = "unknown"
 
     # OS-specific version detection
-    if system == "Darwin":  # macOS
+    if system == "Darwin":
         try:
             sw_vers_output = subprocess.check_output(['sw_vers'], text=True).strip()
             os_parts = {}
@@ -45,7 +47,6 @@ def build_developer_prompt():
             os_info = f"{platform.system()} {platform.release()}"
     elif system == "Linux":
         try:
-            # Try to get distro info from /etc/os-release
             with open('/etc/os-release', 'r') as f:
                 os_release = dict(line.strip().split('=', 1) for line in f if '=' in line)
             distro_name = os_release.get('PRETTY_NAME', '').strip('"')
@@ -66,7 +67,9 @@ def build_developer_prompt():
 
     shell = os.environ.get('SHELL', os.environ.get('COMSPEC', 'unknown'))
 
+    interactive_note = "You are in an interactive session. You may ask clarifying questions between turns.\n" if interactive else ""
     return (f"{DEVELOPER_PROMPT}\n"
+        f"{interactive_note}"
         "System info: \n"
         f" - OS: {os_info}\n"
         f" - Kernel: {kernel_info}\n"
@@ -80,16 +83,98 @@ def clean_url(url):
         return url
 
     query_params = parse_qs(parsed.query, keep_blank_values=True)
-    # Remove all utm_* parameters
     cleaned_params = {k: v for k, v in query_params.items() if not k.startswith('utm_')}
 
     if not cleaned_params:
-        # No query parameters left
         return urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, '', parsed.fragment))
 
-    # Reconstruct query string
     cleaned_query = urlencode(cleaned_params, doseq=True)
     return urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, cleaned_query, parsed.fragment))
+
+def load_history():
+    try:
+        with open(HISTORY_FILE) as f:
+            return json.load(f).get("messages", [])
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+
+def save_history(messages):
+    with open(HISTORY_FILE, 'w') as f:
+        json.dump({"messages": messages}, f)
+
+def build_api_input(messages, interactive=False):
+    """Convert history messages to OpenAI Responses API input format."""
+    api_input = [
+        {"role": "developer", "content": [{"type": "input_text", "text": build_developer_prompt(interactive)}]}
+    ]
+    for msg in messages:
+        content_type = "input_text" if msg["role"] == "user" else "output_text"
+        api_input.append({"role": msg["role"], "content": [{"type": content_type, "text": msg["text"]}]})
+    return api_input
+
+def call_api(client, model, messages, interactive=False):
+    return client.responses.create(
+        model=model,
+        input=build_api_input(messages, interactive),
+        tools=[{"type": "web_search"}],
+        tool_choice="auto",
+        include=["web_search_call.action.sources"],
+    )
+
+def format_response(response):
+    """Extract output text and sources, replacing inline citations with numbered markers."""
+    sources = []
+    for item in response.output:
+        if item.type != "message":
+            continue
+        for block in getattr(item, "content", []):
+            if block.type != "output_text":
+                continue
+            for ann in getattr(block, "annotations", []):
+                if ann.type == "url_citation":
+                    sources.append({
+                        "title": ann.title,
+                        "url": ann.url,
+                        "start": ann.start_index,
+                        "end": ann.end_index,
+                    })
+
+    output_text = response.output_text.strip()
+    unique_sources = []
+
+    if sources:
+        # Deduplicate sources by cleaned URL while preserving first appearance order
+        seen_urls = {}
+        sources_sorted = sorted(sources, key=lambda x: x["start"])
+        for src in sources_sorted:
+            cleaned_url = clean_url(src["url"])
+            if cleaned_url not in seen_urls:
+                seen_urls[cleaned_url] = len(unique_sources) + 1
+                src["cleaned_url"] = cleaned_url
+                unique_sources.append(src)
+            src["num"] = seen_urls[cleaned_url]
+        # Replace from end to beginning to avoid index shifting
+        for src in reversed(sources_sorted):
+            output_text = output_text[:src["start"]] + f"[{src['num']}]" + output_text[src["end"]:]
+
+    return output_text, unique_sources
+
+def print_response(output_text, sources):
+    # Print main text output with numbered citations
+    print(output_text)
+    if sources:
+        print("\n----------\nSources:")
+        for src in sources:
+            print(f"[{src['num']}] {src['cleaned_url']}")
+
+def exchange(client, model, user_text, messages, interactive=False):
+    """Send a user message, append both turns to messages, save history, and return formatted output."""
+    messages.append({"role": "user", "text": user_text})
+    response = call_api(client, model, messages, interactive)
+    output_text, sources = format_response(response)
+    messages.append({"role": "assistant", "text": response.output_text.strip()})
+    save_history(messages)
+    return output_text, sources
 
 def main():
     # Build help epilog with configuration info
@@ -97,14 +182,14 @@ def main():
 Configuration:
   Default model: {DEFAULT_MODEL} (fast)
   Deep model (-d): {DEEP_MODEL}
-
-Developer prompt sent to API:
-  {build_developer_prompt()}
+  History file: {HISTORY_FILE}
 
 Examples:
-  chat.py "what is the capital of France"
-  echo "some context" | chat.py "analyze this"
-  chat.py -d "complex question requiring deeper thinking"
+  chat "what is the capital of France"
+  echo "some context" | chat "analyze this"
+  chat -f "and what about Germany?"
+  chat -i "let's talk about Python packaging"
+  chat -fi "continuing from before..."
 """
 
     parser = argparse.ArgumentParser(
@@ -112,23 +197,26 @@ Examples:
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("prompt", nargs="+", help="The prompt/question to send to the AI")
+    parser.add_argument("prompt", nargs="*", help="The prompt/question to send to the AI")
+    parser.add_argument("-f", "--follow", action="store_true", help="Follow up on previous conversation")
+    parser.add_argument("-i", "--interactive", action="store_true", help="Enter interactive REPL session")
     parser.add_argument("-d", "--deep", action="store_true", help=f"Use deeper thinking model ({DEEP_MODEL})")
     parser.add_argument("--dump-headers", action="store_true", help="Dump response headers from the REST API")
 
     args = parser.parse_args()
     prompt = " ".join(args.prompt).strip()
 
+    if not args.interactive and not prompt:
+        print("usage: chat [-f] [-i] [-d] <prompt>", file=sys.stderr)
+        sys.exit(1)
+
     # Select model based on flag
     model = DEEP_MODEL if args.deep else DEFAULT_MODEL
+    messages = load_history() if args.follow else []
 
     stdin = ""
-    if not sys.stdin.isatty():
+    if not sys.stdin.isatty() and not args.interactive:
         stdin = sys.stdin.read().strip()
-
-    if not prompt:
-        print("usage: chat <prompt>  (optionally pipe input)", file=sys.stderr)
-        sys.exit(1)
 
     api_key = os.environ.get("OPENAI_API_KEY")
     if not api_key:
@@ -153,104 +241,44 @@ Examples:
     http_client = httpx.Client(event_hooks={'request': [request_hook], 'response': [response_hook]})
     client = OpenAI(api_key=api_key, http_client=http_client)
 
-    # Build up input structure
-    input = [
-        {
-            "role": "developer", "content": [
-                {
-                    "type": "input_text",
-                    "text": build_developer_prompt()
-                }
-            ],
-        },
-        {
-            "role": "user", "content": [ {"type": "input_text", "text": prompt} ]
-        }
-    ]
-    if stdin:
-        input.append({
-            "role": "user", "content": [ {"type": "input_text", "text": f"Context:\n{stdin}"} ]
-        })
-
-    response = client.responses.create(
-        model=model,
-        input=input,
-        tools=[{"type": "web_search"}],
-        tool_choice="auto",
-        include=["web_search_call.action.sources"],
-    )
-
-    # Dump headers if requested
-    if args.dump_headers:
+    def maybe_dump_headers():
+        if not args.dump_headers:
+            return
         print("\n=== Request ===", file=sys.stderr)
         if captured_request_info:
             print(f"{captured_request_info.get('method', 'UNKNOWN')} {captured_request_info.get('url', 'UNKNOWN')}", file=sys.stderr)
-            print("", file=sys.stderr)
-
         if captured_request_headers:
             for key, value in captured_request_headers.items():
                 print(f"{key}: {value}", file=sys.stderr)
-        else:
-            print("Warning: No request headers captured", file=sys.stderr)
-
         print("\n=== Response Headers ===", file=sys.stderr)
         if captured_response_headers:
             for key, value in captured_response_headers.items():
                 print(f"{key}: {value}", file=sys.stderr)
-        else:
-            print("Warning: No response headers captured", file=sys.stderr)
         print("========================\n", file=sys.stderr)
 
-    # Extract citations if any
-    sources = []
-    for item in response.output:
-        if item.type != "message":
-            continue
+    if prompt:
+        user_text = f"{prompt}\n\nContext:\n{stdin}" if stdin else prompt
+        output_text, sources = exchange(client, model, user_text, messages, args.interactive)
+        maybe_dump_headers()
+        print_response(output_text, sources)
+        #print(response.model_dump_json(indent=2), file=sys.stderr)
 
-        for block in getattr(item, "content", []):
-            if block.type != "output_text":
-                continue
-
-            for ann in getattr(block, "annotations", []):
-                if ann.type == "url_citation":
-                    sources.append({
-                        "title": ann.title,
-                        "url": ann.url,
-                        "start": ann.start_index,
-                        "end": ann.end_index,
-                    })
-
-    # Replace inline citations with numbered markers
-    output_text = response.output_text.strip()
-    if sources:
-        # Deduplicate sources by cleaned URL while preserving first appearance order
-        seen_urls = {}
-        unique_sources = []
-        sources_sorted = sorted(sources, key=lambda x: x["start"])
-
-        for src in sources_sorted:
-            cleaned_url = clean_url(src["url"])
-            if cleaned_url not in seen_urls:
-                seen_urls[cleaned_url] = len(unique_sources) + 1
-                src["cleaned_url"] = cleaned_url
-                unique_sources.append(src)
-            src["num"] = seen_urls[cleaned_url]
-
-        # Replace from end to beginning to avoid index shifting
-        for src in reversed(sources_sorted):
-            output_text = output_text[:src["start"]] + f"[{src['num']}]" + output_text[src["end"]:]
-
-    # Print main text output with numbered citations
-    print(output_text)
-
-    #print(response.model_dump_json(indent=2), file=sys.stderr)
-
-    if sources:
-        print("\n----------\nSources:")
-        for src in unique_sources:
-            print(f"[{src['num']}] {src['cleaned_url']}")
+    if args.interactive:
+        if prompt:
+            print()
+        print("(empty line or Ctrl+C to exit)", file=sys.stderr)
+        try:
+            while True:
+                user_input = input("> ").strip()
+                if not user_input:
+                    break
+                output_text, sources = exchange(client, model, user_input, messages, interactive=True)
+                maybe_dump_headers()
+                print()
+                print_response(output_text, sources)
+                print()
+        except (KeyboardInterrupt, EOFError):
+            print()
 
 if __name__ == "__main__":
     main()
-
-

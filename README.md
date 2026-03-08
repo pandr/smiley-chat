@@ -54,6 +54,9 @@ python C:\path\to\chat.py %*
 ```bash
 chat "what is the capital of France"
 echo "some context" | chat "analyze this"
+chat -f "and what about Germany?"
+chat -i "let's talk about Python packaging"
+chat -fi "continuing from our last exchange..."
 chat -d "complex question requiring deeper thinking"
 ```
 
@@ -61,12 +64,19 @@ On Windows (PowerShell):
 ```powershell
 chat "what is the capital of France"
 "some context" | chat "analyze this"
-chat -d "complex question requiring deeper thinking"
+chat -f "and what about Germany?"
+chat -i "let's talk about Python packaging"
 ```
 
 ## Options
 
+- `-f, --follow`: Follow up on the previous conversation (loads `~/.chat_history`)
+- `-i, --interactive`: Enter an interactive REPL session
 - `-d, --deep`: Use deeper thinking model (gpt-5-mini)
 - `--dump-headers`: Show API request/response headers for debugging
+
+Flags can be combined: `chat -fi` loads history and enters interactive mode.
+
+Conversation history is stored in `~/.chat_history`. Each new invocation without `-f` starts a fresh conversation.
 
 Run `chat.py --help` for full details.
