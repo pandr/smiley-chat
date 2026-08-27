@@ -72,7 +72,7 @@ chat -i "let's talk about Python packaging"
 
 - `-f, --follow`: Follow up on the previous conversation (loads `~/.chat_history`)
 - `-i, --interactive`: Enter an interactive REPL session
-- `-d, --deep`: Use deeper thinking model (gpt-5-mini)
+- `-d, --deep`: Use deeper thinking model (gpt-5.4)
 - `--dump-headers`: Show API request/response headers for debugging
 
 Flags can be combined: `chat -fi` loads history and enters interactive mode.

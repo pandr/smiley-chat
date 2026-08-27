@@ -10,14 +10,18 @@ from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 # Model configuration
 DEFAULT_MODEL = "gpt-4.1"
-DEEP_MODEL = "gpt-5-mini"
+DEEP_MODEL = "gpt-5.4"
 
 HISTORY_FILE = os.path.expanduser("~/.chat_history")
 
 # Developer prompt template
-DEVELOPER_PROMPT = ("You are a concise, technical assistant. Answer tersely. "
+DEVELOPER_PROMPT = ("You are a concise, technical assistant. Answer tersely: give a single best answer, "
+                    "not a list of alternatives, unless the user explicitly asks for options. "
                     "Do not use markdown or non ascii symbols (e.g. emojis) - user is on a terminal. "
-                    "Avoid fluff. Your answer should not contain a summary; then it was too long to begin with. "
+                    "Do not offer further help, ask follow-up questions, or suggest what you could also do next - "
+                    "just answer what was asked. "
+                    "Do not end with a summary, recap, or restatement of your answer (e.g. no closing 'So:' line). "
+                    "Avoid fluff, hedging, and preamble. "
                     "Prefer OS-specific paths, commands, and behaviors as indicated by the System info below. "
                     "If unsure, state briefly what additional information would be needed. ")
 
